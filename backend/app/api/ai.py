@@ -6,6 +6,7 @@ import json
 import re
 
 from app.database import get_db
+from app.services import usage_metrics
 from app.models import TankReading, Location, OilPrice, Company, DailyUsage, Temperature, OilOrder
 from app.config import settings
 from app.api.dashboard import get_seasonal_burn_rate, get_season_label
@@ -18,33 +19,10 @@ async def _gather_context(db: Session) -> dict:
 
     tank_data = {}
     if location:
-        reading = db.query(TankReading).filter(
-            TankReading.location_id == location.id,
-            TankReading.is_anomaly == False
-        ).order_by(TankReading.timestamp.desc()).first()
+        current_level, _ = usage_metrics.current_level(db, location)
+        avg_daily = usage_metrics.usage_window(db, location.id, 30)["avg_daily"]
 
-        thirty_days_ago = datetime.utcnow() - timedelta(days=30)
-        readings_30d = db.query(TankReading).filter(
-            TankReading.location_id == location.id,
-            TankReading.timestamp >= thirty_days_ago,
-            TankReading.is_anomaly == False,
-            TankReading.is_fill_event == False,
-            TankReading.is_post_fill_unstable == False
-        ).order_by(TankReading.timestamp).all()
-
-        day_buckets = {}
-        for r in readings_30d:
-            day = r.timestamp.date()
-            if day not in day_buckets:
-                day_buckets[day] = {"first": float(r.gallons), "last": float(r.gallons)}
-            else:
-                day_buckets[day]["last"] = float(r.gallons)
-
-        total_usage_30d = sum(max(0, v["first"] - v["last"]) for v in day_buckets.values())
-        days_with_data = len(day_buckets)
-        avg_daily = total_usage_30d / days_with_data if days_with_data > 0 else 0
-
-        current_gallons = float(reading.gallons) if reading else None
+        current_gallons = current_level
         capacity = float(location.tank_capacity or 275)
 
         # Seasonal burn rate from prior-year same-period data

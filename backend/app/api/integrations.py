@@ -23,6 +23,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Optional
 
 import numpy as np
+import pytz
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy import desc, func, text
 from sqlalchemy.orm import Session
@@ -31,6 +32,7 @@ from app.api.dashboard import get_season_label, get_seasonal_burn_rate
 from app.database import get_db
 from app.models import Company, DailyUsage, Location, OilOrder, OilPrice, TankReading
 from app.services import market_signals as ms
+from app.services import usage_metrics
 
 router = APIRouter()
 
@@ -40,46 +42,24 @@ TREND_STABLE_BAND_PCT = {7: 1.0, 30: 2.0}
 
 # ── helpers ───────────────────────────────────────────────────────────────────
 
-def _iqr_avg(values: list[float]) -> float:
-    """Mean of values after removing IQR upper-fence outliers (if ≥70% survive)."""
-    if not values:
-        return 0.0
-    s = sorted(values)
-    n = len(s)
-    q1, q3 = s[n // 4], s[(3 * n) // 4]
-    upper = q3 + 1.5 * (q3 - q1)
-    filtered = [v for v in s if v <= upper]
-    if len(filtered) >= int(n * 0.7):
-        s = filtered
-    return sum(s) / len(s)
-
-
 def _smoothed_burn_stats(usage_rows) -> dict:
     """
-    Compute burn-rate statistics from DailyUsage rows.
+    Burn-rate statistics from DailyUsage rows: window total / window days.
 
-    Returns avg, median, plus rolling 7 / 14 / 30-day averages with IQR
-    filtering applied to each window so isolated spikes don't inflate the
-    figure that HA uses for days-remaining math.
+    Daily rows are already conserved against the tank level (see usage_engine), so
+    plain averages are used: 7 days of usage equals the 7-day drop in the tank.
     """
     if not usage_rows:
         return {"avg": 0.0, "median": 0.0, "7d_avg": 0.0, "14d_avg": 0.0, "30d_avg": 0.0}
 
     rows = sorted(usage_rows, key=lambda r: r.date)
     values = [float(r.gallons) for r in rows]
-
-    avg = round(_iqr_avg(values), 3)
-    median = round(float(np.median(values)), 3)
-
-    def _window_avg(n: int) -> float:
-        return round(_iqr_avg([float(r.gallons) for r in rows[-n:]]), 3)
-
     return {
-        "avg": avg,
-        "median": median,
-        "7d_avg": _window_avg(7),
-        "14d_avg": _window_avg(14),
-        "30d_avg": _window_avg(30),
+        "avg": usage_metrics.window_stats(rows)["avg_daily"],
+        "median": round(float(np.median(values)), 3),
+        "7d_avg": usage_metrics.window_stats(rows[-7:])["avg_daily"],
+        "14d_avg": usage_metrics.window_stats(rows[-14:])["avg_daily"],
+        "30d_avg": usage_metrics.window_stats(rows[-30:])["avg_daily"],
     }
 
 
@@ -136,12 +116,11 @@ def _resolve_location(db: Session, location_id: Optional[int]) -> Optional[Locat
     return q.first()
 
 
-def _utc_iso(dt: datetime) -> str:
-    """ISO-8601 with explicit UTC offset. DB timestamps are naive UTC; HA timestamp
-    sensors reject datetimes without a timezone."""
+def _eastern_to_utc(dt: datetime) -> datetime:
+    """Tank reading timestamps are naive US/Eastern (the Smart Oil Gauge clock)."""
     if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc).isoformat()
+        dt = pytz.timezone("America/New_York").localize(dt)
+    return dt.astimezone(timezone.utc)
 
 
 def _trend_label(pct: Optional[float], days: int) -> Optional[str]:
@@ -325,25 +304,18 @@ async def get_home_assistant_state(
 
     if location:
         tank_capacity = float(location.tank_capacity or 275.0)
-        reading = (
-            db.query(TankReading)
-            .filter(
-                TankReading.location_id == location.id,
-                TankReading.is_anomaly == False,
-            )
-            .order_by(TankReading.timestamp.desc())
-            .first()
-        )
-        if reading:
-            tank_gallons = round(float(reading.gallons), 1)
+        level, reading_ts = usage_metrics.current_level(db, location)
+        if level is not None:
+            tank_gallons = round(level, 1)
             tank_percent_full = round(tank_gallons / tank_capacity * 100, 1)
             tank_space_available = round(tank_capacity - tank_gallons, 1)
-            tank_last_reading_at = _utc_iso(reading.timestamp)
+        if reading_ts is not None:
+            reading_utc = _eastern_to_utc(reading_ts)
+            tank_last_reading_at = reading_utc.isoformat()
             tank_last_reading_age_hours = round(
-                (datetime.now(timezone.utc) - reading.timestamp.replace(tzinfo=timezone.utc)
-                 ).total_seconds() / 3600, 1)
+                (datetime.now(timezone.utc) - reading_utc).total_seconds() / 3600, 1)
 
-    # ── Burn Rate (IQR-smoothed, seasonal-aware) ──────────────────────────────
+    # ── Burn Rate (conserved daily usage, seasonal-aware) ─────────────────────────
     burn_rate_daily = 0.0
     burn_rate_source = "none"
     burn_rate_7d = 0.0
@@ -592,7 +564,7 @@ async def get_ha_daily_usage(
 
     values = [float(r.gallons) for r in usage_rows]
     total = round(sum(values), 2)
-    avg_daily = round(_iqr_avg(values), 3)
+    avg_daily = round(total / len(values), 3)
 
     daily = []
     for i, row in enumerate(usage_rows):

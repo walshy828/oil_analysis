@@ -2,6 +2,7 @@ import httpx
 from bs4 import BeautifulSoup
 from typing import List, Dict, Any
 from datetime import datetime, timedelta
+import pytz
 from sqlalchemy.orm import Session
 import os
 import re
@@ -148,7 +149,8 @@ class SmartOilGaugeScraper(BaseScraper):
                 print(f"Current level: {current_gallons} gallons")
                 
                 # Save to DB using TankService
-                ts = datetime.utcnow()
+                # Naive US/Eastern, the same clock as the Smart Oil Gauge CSV history.
+                ts = datetime.now(pytz.timezone("America/New_York")).replace(tzinfo=None)
                 service = TankService(db)
                 reading = service.add_reading(location.id, current_gallons, ts)
                 print(f"Saved reading: {reading.id} ({reading.gallons} gal)")

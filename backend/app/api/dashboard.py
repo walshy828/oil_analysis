@@ -7,6 +7,7 @@ from statistics import mean
 
 from app.database import get_db
 from app.models import OilPrice, OilOrder, Company, Temperature, Location, TankReading, DailyUsage
+from app.services import usage_metrics
 
 router = APIRouter()
 
@@ -22,53 +23,8 @@ def get_season_label(month: int) -> str:
 
 
 def get_seasonal_burn_rate(db: Session, location_id: int):
-    """
-    Returns (avg_daily_gallons, num_days) using the same calendar month from
-    prior years (older than 60 days). Falls back to ±1 month window if fewer
-    than 14 same-month records exist. Uses IQR-based outlier filtering to
-    prevent anomalous high-usage days from inflating the seasonal estimate.
-    Returns (None, 0) if insufficient historical data exists.
-    """
-    today = date.today()
-    month = today.month
-    cutoff = today - timedelta(days=60)
-
-    # Primary: exact same calendar month from prior years
-    rows = db.query(DailyUsage).filter(
-        DailyUsage.location_id == location_id,
-        DailyUsage.date < cutoff,
-        extract("month", DailyUsage.date) == month
-    ).all()
-
-    if len(rows) < 14:
-        # Fallback: ±1 calendar month
-        prev_month = (month - 2) % 12 + 1
-        next_month = month % 12 + 1
-        rows = db.query(DailyUsage).filter(
-            DailyUsage.location_id == location_id,
-            DailyUsage.date < cutoff,
-            extract("month", DailyUsage.date).in_([prev_month, month, next_month])
-        ).all()
-
-    if len(rows) < 7:
-        return None, 0
-
-    values = sorted(float(r.gallons) for r in rows)
-    n = len(values)
-
-    # IQR-based outlier filtering: remove upper fence values
-    q1 = values[n // 4]
-    q3 = values[(3 * n) // 4]
-    iqr = q3 - q1
-    upper_fence = q3 + 1.5 * iqr
-    filtered = [v for v in values if v <= upper_fence]
-
-    # Only apply filtering if it retains at least 70% of records
-    if len(filtered) >= int(n * 0.7):
-        values = filtered
-
-    avg = sum(values) / len(values)
-    return round(avg, 2), n
+    """(avg_daily_gallons, num_days) for this calendar month in prior years. See usage_metrics."""
+    return usage_metrics.seasonal_burn_rate(db, location_id)
 
 
 @router.get("/summary")
@@ -178,43 +134,10 @@ async def get_tank_status(
     if not location:
         return {"available": False, "message": "No location configured"}
 
-    reading = db.query(TankReading).filter(
-        TankReading.location_id == location.id,
-        TankReading.is_anomaly == False
-    ).order_by(TankReading.timestamp.desc()).first()
+    current_gallons, last_reading_at = usage_metrics.current_level(db, location)
 
-    # 30-day burn rate from DailyUsage
-    thirty_days_ago = date.today() - timedelta(days=30)
-    usage_rows = db.query(DailyUsage).filter(
-        DailyUsage.location_id == location.id,
-        DailyUsage.date >= thirty_days_ago
-    ).all()
-
-    # Also try direct tank reading diff if DailyUsage is empty
-    if not usage_rows:
-        from datetime import datetime as dt
-        raw_readings = db.query(TankReading).filter(
-            TankReading.location_id == location.id,
-            TankReading.timestamp >= dt.utcnow() - timedelta(days=30),
-            TankReading.is_anomaly == False,
-            TankReading.is_fill_event == False,
-            TankReading.is_post_fill_unstable == False,
-        ).order_by(TankReading.timestamp).all()
-
-        day_buckets = {}
-        for r in raw_readings:
-            day = r.timestamp.date()
-            if day not in day_buckets:
-                day_buckets[day] = {"first": float(r.gallons), "last": float(r.gallons)}
-            else:
-                day_buckets[day]["last"] = float(r.gallons)
-        total_usage = sum(max(0, v["first"] - v["last"]) for v in day_buckets.values())
-        days_with_data = len(day_buckets)
-    else:
-        total_usage = sum(float(u.gallons) for u in usage_rows)
-        days_with_data = len(usage_rows)
-
-    burn_rate_30d = total_usage / days_with_data if days_with_data > 0 else 0
+    # 30-day burn rate: total usage over the last 30 computed days / 30
+    burn_rate_30d = usage_metrics.usage_window(db, location.id, 30)["avg_daily"]
 
     # Seasonal rate: same ±1 calendar month from prior years
     seasonal_rate, seasonal_days = get_seasonal_burn_rate(db, location.id)
@@ -227,7 +150,6 @@ async def get_tank_status(
 
     season = get_season_label(date.today().month)
 
-    current_gallons = float(reading.gallons) if reading else None
     capacity = float(location.tank_capacity or 275)
     percent_full = (current_gallons / capacity * 100) if current_gallons else None
     days_remaining = (current_gallons / effective_rate) if (current_gallons and effective_rate > 0) else None
@@ -265,7 +187,7 @@ async def get_tank_status(
         "days_remaining": round(days_remaining, 0) if days_remaining else None,
         "estimated_depletion": depletion_date,
         "urgency": urgency,
-        "last_reading_at": reading.timestamp.isoformat() if reading else None,
+        "last_reading_at": last_reading_at.isoformat() if last_reading_at else None,
     }
 
 

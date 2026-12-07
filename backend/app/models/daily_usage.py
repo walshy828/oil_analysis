@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, Float, Date, ForeignKey, Boolean, String, DateTime
+from sqlalchemy import Column, Integer, Float, Date, ForeignKey, Boolean, String, DateTime, UniqueConstraint
 from sqlalchemy.orm import relationship
 from datetime import datetime
 from app.database import Base
@@ -9,6 +9,7 @@ class DailyUsage(Base):
     This table provides a clean, reconciled dataset for analytics.
     """
     __tablename__ = "daily_usage"
+    __table_args__ = (UniqueConstraint("location_id", "date", name="uq_daily_usage_location_date"),)
 
     id = Column(Integer, primary_key=True, index=True)
     location_id = Column(Integer, ForeignKey("locations.id"), nullable=False, index=True)
@@ -17,7 +18,7 @@ class DailyUsage(Base):
     
     # Metadata
     is_estimated = Column(Boolean, default=False)
-    source = Column(String, default="sensor") # 'sensor_adjusted', 'hdd_estimated', 'sensor_raw'
+    source = Column(String, default="sensor")  # see SOURCE_* in services/usage_normalization.py
     temperature_avg = Column(Float, nullable=True)
     hdd = Column(Float, nullable=True) # Heating Degree Days for this date
     

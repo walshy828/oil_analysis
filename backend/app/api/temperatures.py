@@ -8,7 +8,7 @@ import io
 import httpx
 
 from app.database import get_db
-from app.models import Temperature, Location, TankReading
+from app.models import Temperature, Location, TankReading, DailyUsage
 
 router = APIRouter()
 
@@ -250,30 +250,15 @@ async def get_usage_correlation(
         Temperature.date >= start_date
     ).order_by(Temperature.date).all()
     
-    # Get tank readings for usage calculation
-    readings = db.query(TankReading).filter(
-        TankReading.location_id == location_id,
-        TankReading.timestamp >= start_date,
-        TankReading.is_anomaly == False,
-        TankReading.is_post_fill_unstable == False,
-        TankReading.is_fill_event == False
-    ).order_by(TankReading.timestamp).all()
-    
-    # Calculate daily usage
-    daily_usage = {}
-    for r in readings:
-        day = r.timestamp.date()
-        if day not in daily_usage:
-            daily_usage[day] = {'first': r.gallons, 'last': r.gallons}
-        else:
-            daily_usage[day]['last'] = r.gallons
-    
-    # Calculate actual usage per day
-    usage_by_date = {}
-    for day, data in daily_usage.items():
-        usage = max(0, data['first'] - data['last'])
-        usage_by_date[day] = round(usage, 2)
-    
+    # Daily usage from the normalized table (same numbers as the Command Center / HA)
+    usage_by_date = {
+        d: round(float(g), 2)
+        for d, g in db.query(DailyUsage.date, DailyUsage.gallons).filter(
+            DailyUsage.location_id == location_id,
+            DailyUsage.date >= start_date,
+        ).all()
+    }
+
     # Combine temperature and usage data
     combined_data = []
     for t in temps:

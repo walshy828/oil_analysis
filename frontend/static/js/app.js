@@ -3557,15 +3557,26 @@ async function loadTankChart() {
       data: {
         labels,
         datasets: [{
-          label: 'Tank Level (gal)',
+          label: 'Sensor reading (gal)',
           data,
-          borderColor: 'rgba(59, 130, 246, 0.6)',
+          borderColor: 'rgba(59, 130, 246, 0.35)',
+          borderWidth: 1,
           pointBackgroundColor: pointColors,
           pointRadius: includeAnomalies ? 2 : 0,
           pointHoverRadius: 4,
           fill: true,
-          backgroundColor: 'rgba(59, 130, 246, 0.08)',
-          tension: 0.2
+          backgroundColor: 'rgba(59, 130, 246, 0.06)',
+          tension: 0
+        }, {
+          // True level as fitted by the usage engine; usage figures are differences of this line
+          label: 'Fitted level (gal)',
+          data: readings.map(r => r.fitted_gallons),
+          borderColor: 'rgba(16, 185, 129, 0.9)',
+          borderWidth: 2,
+          pointRadius: 0,
+          fill: false,
+          spanGaps: false,
+          tension: 0
         }]
       },
       options: {
@@ -3576,7 +3587,7 @@ async function loadTankChart() {
           intersect: false,
         },
         plugins: {
-          legend: { display: false }
+          legend: { display: true, labels: { boxWidth: 12 } }
         },
         scales: {
           x: {
@@ -3684,7 +3695,9 @@ function renderUsageDetailTable(readings) {
       const diffMs = new Date(r.timestamp) - new Date(prev.timestamp);
       const diffHours = diffMs / (1000 * 60 * 60);
 
-      used = prev.gallons - r.gallons;
+      // Use the fitted level when available so sensor dropouts don't show as burn
+      const level = (x) => (x.fitted_gallons ?? x.gallons);
+      used = level(prev) - level(r);
 
       if (Math.abs(used) > 0.1) {
         if (used > 0) {
@@ -3716,7 +3729,7 @@ function renderUsageDetailTable(readings) {
                     <div class="font-bold">${new Date(r.timestamp).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}</div>
                     <div class="text-xs text-secondary">${new Date(r.timestamp).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })}</div>
                 </td>
-                <td class="mono font-bold text-lg">${r.gallons.toFixed(1)}<span class="text-xs text-secondary font-normal ml-xs">gal</span></td>
+                <td class="mono font-bold text-lg">${(r.fitted_gallons ?? r.gallons).toFixed(1)}<span class="text-xs text-secondary font-normal ml-xs">gal</span>${r.fitted_gallons != null && Math.abs(r.fitted_gallons - r.gallons) >= 0.5 ? `<div class="text-xs text-muted font-normal">sensor ${r.gallons.toFixed(1)}</div>` : ''}</td>
                 <td class="text-center">${indicatorHtml}</td>
                 <td class="text-center text-secondary text-sm">${intervalText}</td>
                 <td class="text-center">${burnRateText}</td>
@@ -4414,7 +4427,7 @@ window.openFillPlanModal = function(tank, minPrice) {
         <div class="whatif-section-title">Burn Rate Estimator</div>
         <p class="text-xs text-secondary mb-sm">
           Current: <strong>${effectiveBurnRate.toFixed(2)} gal/day</strong>
-          (${tank.burn_rate_source === 'seasonal' ? (tank.season || '') + ' seasonal avg' : '30-day rolling'})
+          (${tank.burn_rate_source === 'seasonal' ? 'weather-normal forecast' : '30-day rolling'})
           ${tank.burn_rate_30d != null && tank.burn_rate_source === 'seasonal'
             ? ` · ${tank.burn_rate_30d.toFixed(2)} actual 30d` : ''}
         </p>
@@ -6123,7 +6136,7 @@ async function renderCommandCenter(container) {
                     <div class="text-xs text-secondary">Burn Rate</div>
                     <div class="text-sm font-mono font-bold">${tank.avg_daily_usage != null ? tank.avg_daily_usage.toFixed(2) : '—'} gal/day</div>
                     ${tank.burn_rate_source === 'seasonal' && tank.season
-                      ? `<div class="text-xs" style="color:var(--text-secondary);opacity:0.75;">${tank.season} hist · ${tank.seasonal_data_days || '?'}d</div>`
+                      ? `<div class="text-xs" style="color:var(--text-secondary);opacity:0.75;">weather-normal forecast</div>`
                       : `<div class="text-xs text-secondary opacity-60">30-day rolling</div>`}
                     ${tank.burn_rate_source === 'seasonal' && tank.burn_rate_30d != null
                       ? `<div class="text-xs" style="color:var(--text-secondary);opacity:0.5">${tank.burn_rate_30d.toFixed(2)} actual 30d</div>`
@@ -6524,7 +6537,7 @@ async function renderMyHome(container) {
     if (canvas && tankReadings?.length) {
       const readings = tankReadings;
       const labels = readings.map(r => r.timestamp);
-      const data = readings.map(r => r.gallons);
+      const data = readings.map(r => r.fitted_gallons ?? r.gallons);
       const fills = readings.map(r => r.is_fill_event);
       const Chart = window.Chart;
       if (Chart) {

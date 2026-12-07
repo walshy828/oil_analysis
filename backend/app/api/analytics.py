@@ -353,7 +353,7 @@ async def get_yoy_comparison(
     Comparison of indices for a given year vs previous year.
     Includes usage analysis, gap filling from orders, and temperature trends.
     """
-    from app.models import TankReading
+    from app.models import DailyUsage
     current_year = year or date.today().year
     prev_year = current_year - 1
     
@@ -398,25 +398,16 @@ async def get_yoy_comparison(
             temps = temps.filter(Temperature.location_id == location_id)
         temps = temps.all()
         
-        # 3. Tank Reading data
-        readings = db.query(TankReading).filter(
-            TankReading.timestamp >= datetime(target_year, 1, 1),
-            TankReading.timestamp <= datetime(target_year, 12, 31, 23, 59, 59),
-            TankReading.is_anomaly == False,
-            TankReading.is_post_fill_unstable == False,
-            TankReading.is_fill_event == False
+        # 3. Normalized daily usage (same source as the Command Center and Home Assistant)
+        usage_q = db.query(DailyUsage.date, DailyUsage.gallons).filter(
+            DailyUsage.date >= date(target_year, 1, 1),
+            DailyUsage.date <= date(target_year, 12, 31),
         )
         if location_id:
-            readings = readings.filter(TankReading.location_id == location_id)
-        readings = readings.order_by(TankReading.timestamp).all()
-
-        daily_usage_readings = {}
-        for r in readings:
-            day = r.timestamp.date()
-            if day not in daily_usage_readings:
-                daily_usage_readings[day] = {'first': float(r.gallons), 'last': float(r.gallons)}
-            else:
-                daily_usage_readings[day]['last'] = float(r.gallons)
+            usage_q = usage_q.filter(DailyUsage.location_id == location_id)
+        daily_usage_by_date = {}
+        for d, g in usage_q.all():
+            daily_usage_by_date[d] = daily_usage_by_date.get(d, 0.0) + float(g)
 
         # Aggregate by month maps
         monthly = {m: {
@@ -445,7 +436,7 @@ async def get_yoy_comparison(
                 monthly[m]["hdd"] += hdd
                 monthly[m]["avg_temp"].append(float(t.avg_temp))
 
-        # Process Daily Usage (Tank readings + Gap filling)
+        # Process Daily Usage (normalized usage + order gap filling)
         curr_d = start
         today = date.today()
         while curr_d <= end and curr_d <= today:
@@ -453,12 +444,11 @@ async def get_yoy_comparison(
             day_usage = 0
             has_data = False
             
-            if curr_d in daily_usage_readings:
-                data = daily_usage_readings[curr_d]
-                day_usage = max(0, data['first'] - data['last'])
+            if curr_d in daily_usage_by_date:
+                day_usage = daily_usage_by_date[curr_d]
                 has_data = True
-            
-            # Gap fill from orders if no tank data
+
+            # Gap fill from orders if no usage row
             if not has_data:
                 for o in sorted_orders:
                     if o.end_date and o.start_date <= curr_d <= o.end_date:

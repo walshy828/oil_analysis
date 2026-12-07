@@ -24,7 +24,7 @@ _TANK_SCRAPER_TYPES = {"smart_oil_gauge"}
 
 def _run_usage_normalization(db, label: str = "") -> None:
     """
-    Recalculate the last 45 days of DailyUsage for every location.
+    Rebuild DailyUsage for every location (full history; well under a second).
 
     Called inline after a successful tank-data scrape so the normalized burn
     rate and Home Assistant endpoint always reflect the freshest readings.
@@ -39,7 +39,7 @@ def _run_usage_normalization(db, label: str = "") -> None:
         normalizer = UsageNormalizer(db)
         for loc in locations:
             try:
-                normalizer.recalculate_usage(loc.id, days=45)
+                normalizer.recalculate_usage(loc.id)
                 print(f"[{datetime.now()}] {tag}Usage normalization complete: "
                       f"{loc.name} (id={loc.id})")
             except Exception as exc:

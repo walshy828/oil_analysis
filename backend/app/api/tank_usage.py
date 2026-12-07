@@ -12,6 +12,7 @@ from app.database import get_db
 from app.models import TankReading, Location, OilPrice, Company, DailyUsage
 from app.services.usage_normalization import UsageNormalizer
 from app.services.tank_service import TankService
+from app.services import usage_metrics
 
 router = APIRouter()
 
@@ -47,33 +48,67 @@ async def get_tank_readings(
     include_anomalies: bool = Query(False, description="Include flagged anomaly readings"),
     db: Session = Depends(get_db)
 ):
-    """Get tank readings with optional anomaly filtering."""
-    start_date = datetime.utcnow() - timedelta(days=days)
-    
-    query = db.query(TankReading).filter(
-        TankReading.location_id == location_id,
-        TankReading.timestamp >= start_date
-    )
-    
+    """Tank readings with optional anomaly filtering.
+
+    `fitted_gallons` is the usage engine's estimate of the true level at that moment
+    (dropouts and quantization removed); usage figures elsewhere are differences of it.
+    It is null during a delivery and its settle window.
+    """
+    start_date = datetime.now() - timedelta(days=days)
+    location = db.query(Location).filter(Location.id == location_id).first()
+    if not location:
+        raise HTTPException(status_code=404, detail="Location not found")
+
+    rows, res = usage_metrics.engine_window(db, location, start_date)
     if not include_anomalies:
-        query = query.filter(
-            TankReading.is_anomaly == False,
-            TankReading.is_post_fill_unstable == False
-        )
-    
-    readings = query.order_by(TankReading.timestamp).all()
-    
+        rows = [r for r in rows if not r.is_anomaly and not r.is_post_fill_unstable]
+    fitted = usage_metrics.fitted_levels(res, [r.timestamp for r in rows])
+
     return [
         {
             "id": r.id,
             "timestamp": r.timestamp.isoformat(),
             "gallons": r.gallons,
+            "fitted_gallons": f,
             "is_anomaly": r.is_anomaly,
             "is_fill_event": r.is_fill_event,
             "is_post_fill_unstable": r.is_post_fill_unstable
         }
-        for r in readings
+        for r, f in zip(rows, fitted)
     ]
+
+
+@router.get("/usage-hourly")
+async def get_usage_hourly(
+    location_id: int = Query(...),
+    days: int = Query(7, ge=1, le=60),
+    db: Session = Depends(get_db)
+):
+    """
+    Hourly usage from the fitted tank level (same engine as daily usage).
+
+    The gauge resolves ~0.05 gal and burns ~0.03 gal/h, so a single hour is a modelled
+    share of a measured multi-hour drop, not an independent measurement. Use
+    `run_rate_gph_24h` / `run_rate_gpd_24h` for the current burn rate.
+    """
+    location = db.query(Location).filter(Location.id == location_id).first()
+    if not location:
+        raise HTTPException(status_code=404, detail="Location not found")
+    start = datetime.now() - timedelta(days=days)
+    _, res = usage_metrics.engine_window(db, location, start)
+    h = res.hourly[res.hourly.index >= start]
+    m = res.measured.reindex(h.index).fillna(False)
+    last24 = h.tail(24)
+    rate = float(last24.sum()) / len(last24) if len(last24) else 0.0
+    return {
+        "hours": [
+            {"hour": ts.isoformat(), "gallons": round(float(g), 4), "measured": bool(mm)}
+            for ts, g, mm in zip(h.index, h.values, m.values)
+        ],
+        "total": round(float(h.sum()), 2),
+        "run_rate_gph_24h": round(rate, 4),
+        "run_rate_gpd_24h": round(rate * 24, 2),
+    }
 
 
 @router.get("/usage-summary")
@@ -83,22 +118,12 @@ async def get_usage_summary(
     db: Session = Depends(get_db)
 ):
     """
-    Calculate daily usage trends.
-    Usage = difference between first and last clean reading of each day.
-    Also estimates cost based on latest local oil price.
+    Daily usage trend from the normalized `daily_usage` table (the same numbers the
+    Command Center charts and Home Assistant use), plus a cost estimate at the latest
+    local price.
     """
-    start_date = datetime.utcnow() - timedelta(days=days)
-    
-    # Get clean readings (exclude anomalies and unstable)
-    readings = db.query(TankReading).filter(
-        TankReading.location_id == location_id,
-        TankReading.timestamp >= start_date,
-        TankReading.is_anomaly == False,
-        TankReading.is_post_fill_unstable == False,
-        TankReading.is_fill_event == False
-    ).order_by(TankReading.timestamp).all()
-    
-    if not readings:
+    rows = usage_metrics.usage_rows(db, location_id, days)
+    if not rows:
         return {
             "daily_usage": [],
             "total_usage": 0,
@@ -106,29 +131,13 @@ async def get_usage_summary(
             "estimated_cost": 0,
             "latest_price": None
         }
-    
-    # Group by date
-    daily_data = {}
-    for r in readings:
-        day = r.timestamp.date()
-        if day not in daily_data:
-            daily_data[day] = {'first': r.gallons, 'last': r.gallons, 'first_ts': r.timestamp}
-        else:
-            daily_data[day]['last'] = r.gallons
-    
-    # Calculate daily usage (first reading - last reading = consumption)
-    daily_usage = []
-    for day in sorted(daily_data.keys()):
-        data = daily_data[day]
-        usage = max(0, data['first'] - data['last'])  # Ensure non-negative
-        daily_usage.append({
-            'date': day.isoformat(),
-            'usage': round(usage, 2)
-        })
-    
-    total_usage = sum(d['usage'] for d in daily_usage)
-    avg_daily = total_usage / len(daily_usage) if daily_usage else 0
-    
+
+    daily_usage = [{"date": r.date.isoformat(), "usage": round(float(r.gallons), 2), "source": r.source}
+                   for r in rows]
+    stats = usage_metrics.window_stats(rows)
+    total_usage = stats["total"]
+    avg_daily = stats["avg_daily"]
+
     # Get latest local oil price for cost estimation.
     # Prefer a price reported within the last 30 days; fall back to the
     # all-time latest so cost estimation still works when scrapers are lagging.
@@ -185,12 +194,9 @@ async def get_current_level(
     if not location:
         raise HTTPException(status_code=404, detail="Location not found")
     
-    reading = db.query(TankReading).filter(
-        TankReading.location_id == location_id,
-        TankReading.is_anomaly == False
-    ).order_by(TankReading.timestamp.desc()).first()
-    
-    if not reading:
+    level, reading_ts = usage_metrics.current_level(db, location)
+
+    if level is None:
         return {
             "current_gallons": None,
             "tank_capacity": location.tank_capacity,
@@ -199,13 +205,13 @@ async def get_current_level(
         }
     
     tank_capacity = location.tank_capacity or 275.0
-    percent = (reading.gallons / tank_capacity) * 100 if tank_capacity > 0 else 0
-    
+    percent = (level / tank_capacity) * 100 if tank_capacity > 0 else 0
+
     return {
-        "current_gallons": round(reading.gallons, 1),
+        "current_gallons": round(level, 1),
         "tank_capacity": tank_capacity,
         "percent_full": round(percent, 1),
-        "last_reading": reading.timestamp.isoformat()
+        "last_reading": reading_ts.isoformat() if reading_ts else None
     }
 
 

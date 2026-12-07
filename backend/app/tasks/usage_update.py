@@ -20,9 +20,9 @@ def update_daily_usage_job():
         for loc in locations:
             logger.info(f"Updating usage for location {loc.name} (ID: {loc.id})")
             try:
-                # Recalculate last 45 days to capture delayed orders or sensor updates.
-                # UsageNormalizer commits internally; no outer commit needed.
-                normalizer.recalculate_usage(loc.id, days=45)
+                # Full rebuild: deterministic, well under a second, and picks up
+                # late-entered orders. UsageNormalizer commits internally.
+                normalizer.recalculate_usage(loc.id)
             except Exception as e:
                 logger.error(f"Error updating usage for location {loc.id}: {e}")
                 session.rollback()
