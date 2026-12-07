@@ -1,7 +1,8 @@
 from typing import List, Optional, Dict
 from datetime import datetime, timedelta
 from sqlalchemy.orm import Session
-from app.models import TankReading, Location
+from app.models import TankReading, Location, OilOrder
+from app.services import usage_engine as ue
 import csv
 import io
 from fastapi import HTTPException
@@ -12,69 +13,42 @@ class TankService:
 
     def detect_anomalies(self, readings: List[dict], tank_capacity: float = 275.0) -> List[dict]:
         """
-        Process raw readings and flag anomalies:
-        1. Small increases (sensor noise) - flag as anomaly
-        2. Large increases (fill events) - flag as fill
-        3. Post-fill instability (readings near max fluctuating) - flag as unstable
+        Flag readings using the usage engine (see usage_engine.flag_readings):
+        is_anomaly = dropout/outlier away from the fitted level, is_fill_event = first
+        reading after a delivery, is_post_fill_unstable = settle window / blind zone.
         """
         if not readings:
             return []
-        
-        # Sort by timestamp
         readings = sorted(readings, key=lambda x: x['timestamp'])
-        
-        processed = []
-        fill_threshold = 30.0  # Jump of 30+ gallons indicates fill
-        noise_threshold = 2.0  # Small increase up to 2 gallons is noise
-        max_capacity_threshold = tank_capacity * 0.85  # 85% of capacity = "near full"
-        stability_window = 48  # Hours to check for post-fill stability
-        
-        last_stable_value = None
-        fill_event_time = None
-        
-        for i, reading in enumerate(readings):
-            gallons = reading['gallons']
-            ts = reading['timestamp']
-            
-            flags = {
-                'is_anomaly': False,
-                'is_fill_event': False,
-                'is_post_fill_unstable': False
-            }
-            
-            if i > 0:
-                prev_gallons = readings[i - 1]['gallons']
-                delta = gallons - prev_gallons
-                
-                # Check for fill event
-                if delta > fill_threshold:
-                    flags['is_fill_event'] = True
-                    fill_event_time = ts
-                    last_stable_value = None  # Reset stability tracking
-                
-                # Check for noise (small unexpected increase)
-                elif delta > 0 and delta <= noise_threshold:
-                    flags['is_anomaly'] = True
-                
-                # Check for post-fill instability
-                if fill_event_time:
-                    hours_since_fill = (ts - fill_event_time).total_seconds() / 3600
-                    
-                    # Within stability window and near max capacity
-                    if hours_since_fill < stability_window and gallons > max_capacity_threshold:
-                        # Check if readings are fluctuating (variance)
-                        if abs(delta) > 1.0:  # Fluctuation > 1 gallon
-                            flags['is_post_fill_unstable'] = True
-                    elif hours_since_fill >= stability_window:
-                        # Reset fill event tracking after stability window
-                        fill_event_time = None
-            
-            processed.append({
-                **reading,
-                **flags
-            })
-        
-        return processed
+        flags = ue.flag_readings([r['timestamp'] for r in readings],
+                                 [float(r['gallons']) for r in readings], tank_capacity)
+        return [{**r, **{k: bool(v) for k, v in row.items()}}
+                for r, (_, row) in zip(readings, flags.iterrows())]
+
+    def reflag_location(self, location_id: int) -> int:
+        """Recompute flags for every reading of a location; returns rows changed."""
+        location = self.db.query(Location).filter(Location.id == location_id).first()
+        capacity = float(location.tank_capacity or 275.0) if location else 275.0
+        rows = self.db.query(TankReading.id, TankReading.timestamp, TankReading.gallons,
+                             TankReading.is_anomaly, TankReading.is_fill_event,
+                             TankReading.is_post_fill_unstable).filter(
+            TankReading.location_id == location_id).order_by(TankReading.timestamp).all()
+        if not rows:
+            return 0
+        orders = self.db.query(OilOrder.start_date, OilOrder.gallons).filter(
+            OilOrder.location_id == location_id).all()
+        flags = ue.flag_readings([r.timestamp for r in rows], [float(r.gallons) for r in rows], capacity,
+                                 orders=[(o[0], float(o[1])) for o in orders if o[1]])
+        changes = []
+        for r, (_, f) in zip(rows, flags.iterrows()):
+            new = (bool(f.is_anomaly), bool(f.is_fill_event), bool(f.is_post_fill_unstable))
+            if new != (bool(r.is_anomaly), bool(r.is_fill_event), bool(r.is_post_fill_unstable)):
+                changes.append({"id": r.id, "is_anomaly": new[0], "is_fill_event": new[1],
+                                "is_post_fill_unstable": new[2]})
+        if changes:
+            self.db.bulk_update_mappings(TankReading, changes)
+            self.db.commit()
+        return len(changes)
 
     def process_readings_csv(self, file_content: str, location_id: int) -> dict:
         """
@@ -195,8 +169,8 @@ class TankService:
         if existing:
             return existing
 
-        # Get recent readings for context (last 48 hours for stability check)
-        start_check = timestamp - timedelta(hours=48)
+        # Recent readings for context (the fit needs a few days around the new reading)
+        start_check = timestamp - timedelta(days=4)
         recent_readings = self.db.query(TankReading).filter(
             TankReading.location_id == location_id,
             TankReading.timestamp >= start_check

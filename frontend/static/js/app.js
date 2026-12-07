@@ -3209,7 +3209,7 @@ async function loadUsageData() {
   try {
     const [currentLevel, usageSummary] = await Promise.all([
       api.getTankCurrentLevel(usageLocationId),
-      api.getTankUsageSummary(usageLocationId, days)
+      api.getTankUsageSummary(usageLocationId, days, usageStartDate, usageEndDate)
     ]);
 
     // Tank Level Card
@@ -3533,7 +3533,7 @@ async function loadTankChart() {
   const days = getUsageDays();
 
   try {
-    const readings = await api.getTankReadings(usageLocationId, days, includeAnomalies);
+    const readings = await api.getTankReadings(usageLocationId, days, includeAnomalies, usageStartDate, usageEndDate);
 
     const ctx = document.getElementById('tank-level-chart');
     if (!ctx) return;
@@ -6379,6 +6379,49 @@ async function renderMarketIntel(container) {
 
 // ==================== My Home (Tank + Usage) ====================
 
+// Period shown on the Tank & Usage page: a preset (days back from today, 'all') or custom dates
+const HOME_RANGE_PRESETS = [
+  { key: '30', label: '30D', days: 30 },
+  { key: '90', label: '90D', days: 90 },
+  { key: '182', label: '6M', days: 182 },
+  { key: '365', label: '1Y', days: 365 },
+  { key: '730', label: '2Y', days: 730 },
+  { key: 'all', label: 'All', days: null },
+];
+let homeRange = { preset: '30', start: null, end: null };
+
+function isoDay(d) {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+function resolveHomeRange() {
+  const today = new Date();
+  if (homeRange.preset === 'custom' && homeRange.start && homeRange.end) {
+    const days = Math.round((parseLocalDate(homeRange.end) - parseLocalDate(homeRange.start)) / 86400000) + 1;
+    return { start: homeRange.start, end: homeRange.end, days, label: `${formatDate(homeRange.start)} – ${formatDate(homeRange.end)}` };
+  }
+  const p = HOME_RANGE_PRESETS.find(x => x.key === homeRange.preset) || HOME_RANGE_PRESETS[0];
+  const start = new Date(today);
+  if (p.days) start.setDate(start.getDate() - p.days + 1);
+  else start.setFullYear(2011, 0, 1);
+  const days = Math.round((today - start) / 86400000) + 1;
+  const label = p.days ? (p.days <= 90 ? `${p.days} Days` : p.label === '6M' ? '6 Months' : `${p.days / 365} Year${p.days > 365 ? 's' : ''}`) : 'All Time';
+  return { start: isoDay(start), end: isoDay(today), days, label };
+}
+
+window.setHomeRange = function(preset) {
+  homeRange = { preset, start: null, end: null };
+  renderPage('home');
+};
+
+window.setHomeCustomRange = function() {
+  const start = document.getElementById('home-range-start')?.value;
+  const end = document.getElementById('home-range-end')?.value;
+  if (!start || !end || start > end) { showToast('Pick a start date before the end date', 'warning'); return; }
+  homeRange = { preset: 'custom', start, end };
+  renderPage('home');
+};
+
 async function renderMyHome(container) {
   if (!locations || locations.length === 0) {
     container.innerHTML = `
@@ -6394,13 +6437,22 @@ async function renderMyHome(container) {
 
   const location = locations[0];
   const lid = location.id;
+  const range = resolveHomeRange();
+  const rangeControls = `
+    <div class="flex align-center gap-xs" style="flex-wrap:wrap">
+      ${HOME_RANGE_PRESETS.map(p => `<button class="btn btn-sm ${homeRange.preset === p.key ? 'btn-primary' : 'btn-secondary'}" onclick="setHomeRange('${p.key}')">${p.label}</button>`).join('')}
+      <input type="date" id="home-range-start" class="form-input" style="width:140px" value="${range.start}">
+      <span class="text-xs text-secondary">to</span>
+      <input type="date" id="home-range-end" class="form-input" style="width:140px" value="${range.end}">
+      <button class="btn btn-sm ${homeRange.preset === 'custom' ? 'btn-primary' : 'btn-secondary'}" onclick="setHomeCustomRange()">Apply</button>
+    </div>`;
 
   const [tankStatus, usageSummary, tankReadings, fillEvents, hddSummary] = await Promise.all([
     api.getDashboardTankStatus(lid),
-    api.getTankUsageSummary(lid, 30),
-    api.getTankReadings(lid, 30),
+    api.getTankUsageSummary(lid, range.days, range.start, range.end),
+    api.getTankReadings(lid, range.days, false, range.start, range.end),
     api.getTankFillEvents(lid),
-    api.getHddSummary(lid, 30).catch(() => null),
+    api.getHddSummary(lid, range.days, range.start, range.end).catch(() => null),
   ]);
 
   const tank = tankStatus || {};
@@ -6458,7 +6510,7 @@ async function renderMyHome(container) {
         </div>
 
         <div class="card glass-effect animate-fade-in" style="animation-delay:0.1s">
-          <div class="card-header pb-xs"><h3 class="card-title">30-Day Usage</h3></div>
+          <div class="card-header pb-xs"><h3 class="card-title">Usage · ${range.label}</h3></div>
           <div class="card-body">
             <div class="grid grid-2 gap-md">
               <div>
@@ -6508,7 +6560,8 @@ async function renderMyHome(container) {
       <!-- Tank Level Chart -->
       <div class="card glass-effect mb-lg animate-fade-in">
         <div class="card-header">
-          <h3 class="card-title">Tank Level History (30 Days)</h3>
+          <h3 class="card-title">Tank Level History (${range.label})</h3>
+          ${rangeControls}
           <div class="flex gap-sm">
             <span class="text-xs text-secondary flex align-center gap-xs"><span style="width:10px;height:3px;background:var(--accent-success);display:inline-block;border-radius:2px"></span>Clean</span>
             <span class="text-xs text-secondary flex align-center gap-xs"><span style="width:10px;height:3px;background:var(--accent-error);display:inline-block;border-radius:2px"></span>Fill</span>
@@ -6522,7 +6575,7 @@ async function renderMyHome(container) {
       <!-- Usage vs HDD Chart -->
       <div class="card glass-effect animate-fade-in">
         <div class="card-header">
-          <h3 class="card-title">Daily Usage &amp; Temperature</h3>
+          <h3 class="card-title">${range.days > 400 ? 'Monthly' : range.days > 120 ? 'Weekly' : 'Daily'} Usage &amp; Temperature</h3>
         </div>
         <div class="card-body">
           <div class="chart-container" id="myhome-temp-container"><canvas id="myhome-temp-chart"></canvas></div>
@@ -6542,7 +6595,7 @@ async function renderMyHome(container) {
       const Chart = window.Chart;
       if (Chart) {
         const pointColors = fills.map(f => f ? 'rgba(239,68,68,0.9)' : 'rgba(74,222,128,0.6)');
-        const pointRadius = fills.map(f => f ? 6 : 2);
+        const pointRadius = fills.map(f => f ? 6 : (range.days <= 90 ? 2 : 0));
         new Chart(canvas, {
           type: 'line',
           data: {
@@ -6563,7 +6616,7 @@ async function renderMyHome(container) {
             responsive: true, maintainAspectRatio: false,
             plugins: { legend: { display: false } },
             scales: {
-              x: { type: 'time', time: { unit: 'day' }, ticks: { color: 'rgba(255,255,255,0.4)', maxTicksLimit: 10 }, grid: { color: 'rgba(255,255,255,0.05)' } },
+              x: { type: 'time', time: { unit: range.days <= 90 ? 'day' : range.days <= 400 ? 'week' : 'month' }, ticks: { color: 'rgba(255,255,255,0.4)', maxTicksLimit: 10 }, grid: { color: 'rgba(255,255,255,0.05)' } },
               y: { ticks: { color: 'rgba(255,255,255,0.4)' }, grid: { color: 'rgba(255,255,255,0.05)' }, title: { display: true, text: 'Gallons', color: 'rgba(255,255,255,0.4)' } }
             }
           }
@@ -6574,7 +6627,7 @@ async function renderMyHome(container) {
     }
 
     try {
-      const tempData = await api.getTemperatureCorrelation(null, null, 'daily', lid);
+      const tempData = await api.getTemperatureCorrelation(range.start, range.end, range.days > 400 ? 'monthly' : range.days > 120 ? 'weekly' : 'daily', lid);
       if (tempData?.temperatures?.labels?.length) {
         const el = document.getElementById('myhome-temp-chart');
         if (el) storeChart('myhome-temp', createTemperatureChart(el, tempData));

@@ -100,3 +100,28 @@ def test_pava_is_non_increasing():
     fit = ue.pava_nonincreasing(y)
     assert np.all(np.diff(fit) <= 1e-12)
     assert abs(fit.mean() - y.mean()) < 1e-12
+
+
+def test_flags_mark_dropouts_not_snapbacks():
+    ts, g, true = synth(days=10, seed=3)
+    flags = ue.flag_readings(ts, g, CAP)
+    low = (true - g) > 1.0           # readings in a dropout
+    inner = slice(24, -24)            # away from the series edges
+    assert flags.is_anomaly.values[inner][low[inner]].mean() > 0.9
+    assert flags.is_anomaly.values[inner][~low[inner]].mean() < 0.05
+
+
+def test_flags_fill_event_once_per_delivery():
+    ts1, g1, _ = synth(days=10, start_level=80.0, seed=4)
+    ts2, g2, _ = synth(days=10, start_level=220.0, seed=5, start=ts1[-1] + timedelta(hours=1))
+    flags = ue.flag_readings(ts1 + ts2, np.concatenate([g1, g2]), CAP)
+    assert flags.is_fill_event.sum() == 1
+    assert flags.is_fill_event.values[len(ts1)]
+    assert flags.is_post_fill_unstable.values[len(ts1) + 1: len(ts1) + 40].all()
+
+
+def test_sparse_daily_readings_are_not_flagged():
+    start = datetime(2026, 1, 1)
+    ts = [start + timedelta(days=i) for i in range(20)]
+    g = 180.0 - 2.5 * np.arange(20)   # a cold spell read once a day
+    assert not ue.flag_readings(ts, g, CAP).is_anomaly.any()

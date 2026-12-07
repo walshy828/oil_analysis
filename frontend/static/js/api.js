@@ -371,12 +371,19 @@ class ApiClient {
     return response.json();
   }
 
-  async getTankReadings(locationId, days = 30, includeAnomalies = false) {
-    return this.request(`/tank/readings?location_id=${locationId}&days=${days}&include_anomalies=${includeAnomalies}`);
+  // startDate / endDate (YYYY-MM-DD) override `days` when given
+  async getTankReadings(locationId, days = 30, includeAnomalies = false, startDate = null, endDate = null) {
+    let url = `/tank/readings?location_id=${locationId}&days=${days}&include_anomalies=${includeAnomalies}`;
+    if (startDate) url += `&start_date=${startDate}`;
+    if (endDate) url += `&end_date=${endDate}`;
+    return this.request(url);
   }
 
-  async getTankUsageSummary(locationId, days = 30) {
-    return this.request(`/tank/usage-summary?location_id=${locationId}&days=${days}`);
+  async getTankUsageSummary(locationId, days = 30, startDate = null, endDate = null) {
+    let url = `/tank/usage-summary?location_id=${locationId}&days=${days}`;
+    if (startDate) url += `&start_date=${startDate}`;
+    if (endDate) url += `&end_date=${endDate}`;
+    return this.request(url);
   }
 
   async getTankCurrentLevel(locationId) {
@@ -410,8 +417,11 @@ class ApiClient {
     return this.request(url, { method: 'POST' });
   }
 
-  async getHddSummary(locationId, days = 30) {
-    return this.request(`/temperatures/hdd-summary?location_id=${locationId}&days=${days}`);
+  async getHddSummary(locationId, days = 30, startDate = null, endDate = null) {
+    let url = `/temperatures/hdd-summary?location_id=${locationId}&days=${days}`;
+    if (startDate) url += `&start_date=${startDate}`;
+    if (endDate) url += `&end_date=${endDate}`;
+    return this.request(url);
   }
 
   async getUsageCorrelation(locationId, days = 90) {

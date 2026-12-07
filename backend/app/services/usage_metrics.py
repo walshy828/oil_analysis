@@ -27,6 +27,44 @@ def usage_rows(db: Session, location_id: int, days: int):
     return list(reversed(rows))
 
 
+def usage_rows_between(db: Session, location_id: int, start: date, end: date):
+    """Daily rows with start <= date <= end, oldest first."""
+    return db.query(DailyUsage).filter(
+        DailyUsage.location_id == location_id, DailyUsage.date >= start, DailyUsage.date <= end,
+    ).order_by(DailyUsage.date).all()
+
+
+def downsample_readings(items: list, max_points: int) -> list:
+    """
+    Thin a long reading series for charting: one point per time bucket with the median
+    sensor value and the last fitted level. Fill events are always kept as their own point.
+    """
+    if len(items) <= max_points:
+        return items
+    t0 = items[0]["_ts"]; span = (items[-1]["_ts"] - t0).total_seconds()
+    bucket = max(span / max_points, 3600.0)
+    out, cur, key = [], [], None
+    def flush():
+        if not cur:
+            return
+        fitted = [c["fitted_gallons"] for c in cur if c["fitted_gallons"] is not None]
+        out.append({**cur[-1],
+                    "gallons": float(np.median([c["gallons"] for c in cur])),
+                    "fitted_gallons": fitted[-1] if fitted else None,
+                    "is_anomaly": all(c["is_anomaly"] for c in cur),
+                    "is_post_fill_unstable": all(c["is_post_fill_unstable"] for c in cur)})
+    for it in items:
+        if it["is_fill_event"]:
+            flush(); cur = []; out.append(it); key = None
+            continue
+        k = int((it["_ts"] - t0).total_seconds() // bucket)
+        if k != key:
+            flush(); cur = []; key = k
+        cur.append(it)
+    flush()
+    return out
+
+
 def window_stats(rows) -> dict:
     total = sum(float(r.gallons) for r in rows)
     n = len(rows)
@@ -126,13 +164,16 @@ def current_level(db: Session, location: Location) -> Tuple[Optional[float], Opt
     return round(float(fit.iloc[-1]), 1), s.index[-1].to_pydatetime()
 
 
-def engine_window(db: Session, location: Location, start: datetime) -> Tuple[list, "ue.UsageResult"]:
-    """Readings since `start` (plus 3 days of context) run through the usage engine."""
+def engine_window(db: Session, location: Location, start: datetime,
+                  end: Optional[datetime] = None) -> Tuple[list, "ue.UsageResult"]:
+    """Readings in [start, end] (plus 3 days of context each side) run through the usage engine."""
     from app.models import OilOrder, Temperature  # local: keep module import light
     ctx_start = start - timedelta(days=3)
-    rows = db.query(TankReading).filter(
-        TankReading.location_id == location.id, TankReading.timestamp >= ctx_start,
-    ).order_by(TankReading.timestamp).all()
+    q = db.query(TankReading).filter(
+        TankReading.location_id == location.id, TankReading.timestamp >= ctx_start)
+    if end:
+        q = q.filter(TankReading.timestamp <= end + timedelta(days=3))
+    rows = q.order_by(TankReading.timestamp).all()
     orders = db.query(OilOrder.start_date, OilOrder.gallons).filter(
         OilOrder.location_id == location.id, OilOrder.start_date >= ctx_start.date() - timedelta(days=7),
     ).all()
@@ -145,7 +186,7 @@ def engine_window(db: Session, location: Location, start: datetime) -> Tuple[lis
         float(location.tank_capacity or 275.0),
         [(o[0], float(o[1])) for o in orders if o[1]], hdd,
     )
-    return [r for r in rows if r.timestamp >= start], res
+    return [r for r in rows if r.timestamp >= start and (end is None or r.timestamp <= end)], res
 
 
 def fitted_levels(res: "ue.UsageResult", timestamps) -> list:

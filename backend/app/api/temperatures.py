@@ -195,6 +195,8 @@ async def fetch_weather_data(
 async def get_hdd_summary(
     location_id: Optional[int] = None,
     days: int = Query(30, description="Number of days to analyze"),
+    start_date: Optional[date] = Query(None, description="Range start (overrides days)"),
+    end_date: Optional[date] = Query(None, description="Range end (default today)"),
     db: Session = Depends(get_db)
 ):
     """
@@ -202,9 +204,11 @@ async def get_hdd_summary(
     HDD is the standard measure for heating fuel demand.
     Higher HDD = colder weather = more oil usage.
     """
-    start_date = date.today() - timedelta(days=days)
-    
+    start_date = start_date or (date.today() - timedelta(days=days))
+
     query = db.query(Temperature).filter(Temperature.date >= start_date)
+    if end_date:
+        query = query.filter(Temperature.date <= end_date)
     if location_id:
         query = query.filter(Temperature.location_id == location_id)
     

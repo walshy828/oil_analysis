@@ -37,15 +37,21 @@ async def upload_tank_readings(
     
     service = TankService(db)
     result = service.process_readings_csv(text, location_id)
-    
+    if result.get("new_readings"):
+        # re-flag with full context and rebuild daily usage so every view reflects the upload
+        UsageNormalizer(db).recalculate_usage(location_id)
+
     return result
 
 
 @router.get("/readings")
 async def get_tank_readings(
     location_id: int = Query(...),
-    days: int = Query(30, description="Number of days to fetch"),
+    days: int = Query(30, description="Number of days to fetch (ignored when start_date is given)"),
     include_anomalies: bool = Query(False, description="Include flagged anomaly readings"),
+    start_date: Optional[date] = Query(None, description="Range start"),
+    end_date: Optional[date] = Query(None, description="Range end (default today)"),
+    max_points: int = Query(2000, ge=100, le=20000, description="Thin long ranges to about this many points"),
     db: Session = Depends(get_db)
 ):
     """Tank readings with optional anomaly filtering.
@@ -54,18 +60,20 @@ async def get_tank_readings(
     (dropouts and quantization removed); usage figures elsewhere are differences of it.
     It is null during a delivery and its settle window.
     """
-    start_date = datetime.now() - timedelta(days=days)
+    start = datetime.combine(start_date, datetime.min.time()) if start_date else datetime.now() - timedelta(days=days)
+    end = datetime.combine(end_date, datetime.max.time()) if end_date else None
     location = db.query(Location).filter(Location.id == location_id).first()
     if not location:
         raise HTTPException(status_code=404, detail="Location not found")
 
-    rows, res = usage_metrics.engine_window(db, location, start_date)
+    rows, res = usage_metrics.engine_window(db, location, start, end)
     if not include_anomalies:
         rows = [r for r in rows if not r.is_anomaly and not r.is_post_fill_unstable]
     fitted = usage_metrics.fitted_levels(res, [r.timestamp for r in rows])
 
-    return [
+    items = [
         {
+            "_ts": r.timestamp,
             "id": r.id,
             "timestamp": r.timestamp.isoformat(),
             "gallons": r.gallons,
@@ -76,6 +84,10 @@ async def get_tank_readings(
         }
         for r, f in zip(rows, fitted)
     ]
+    items = usage_metrics.downsample_readings(items, max_points)
+    for it in items:
+        it.pop("_ts", None)
+    return items
 
 
 @router.get("/usage-hourly")
@@ -115,6 +127,8 @@ async def get_usage_hourly(
 async def get_usage_summary(
     location_id: int = Query(...),
     days: int = Query(30),
+    start_date: Optional[date] = Query(None, description="Range start (overrides days)"),
+    end_date: Optional[date] = Query(None, description="Range end (default latest day)"),
     db: Session = Depends(get_db)
 ):
     """
@@ -122,7 +136,11 @@ async def get_usage_summary(
     Command Center charts and Home Assistant use), plus a cost estimate at the latest
     local price.
     """
-    rows = usage_metrics.usage_rows(db, location_id, days)
+    if start_date or end_date:
+        rows = usage_metrics.usage_rows_between(
+            db, location_id, start_date or date.min, end_date or date.today())
+    else:
+        rows = usage_metrics.usage_rows(db, location_id, days)
     if not rows:
         return {
             "daily_usage": [],

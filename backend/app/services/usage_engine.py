@@ -347,3 +347,56 @@ def distribute_by_heat(days: List[date], total: float, model: HeatModel) -> List
     if w.sum() <= 0:
         w = np.ones(len(days))
     return [float(x) for x in total * w / w.sum()]
+
+
+# ── Reading flags ───────────────────────────────────────────────────────────
+ANOMALY_GAL = 0.75  # a reading this far from the fitted level is sensor noise (dropouts are ~1.35)
+
+
+def flag_readings(ts, gallons, capacity: float, result: Optional[UsageResult] = None,
+                  orders: Sequence[Tuple[date, float]] = ()) -> pd.DataFrame:
+    """
+    Per-reading quality flags, consistent with how usage is computed.
+
+    * is_anomaly: impossible/isolated outlier, or further than ANOMALY_GAL from the
+      fitted level (a dropout). The snap-back to the true level is NOT an anomaly.
+    * is_fill_event: first reading at the new level after a delivery.
+    * is_post_fill_unstable: rest of the delivery's rise + settle window, or a reading in
+      the high-level blind zone. These are excluded from the fit but are not noise.
+
+    Returns a DataFrame in input order with the three boolean columns.
+    """
+    t = pd.DatetimeIndex(pd.to_datetime(ts))
+    g = np.asarray(gallons, dtype=float)
+    n = len(g)
+    out = pd.DataFrame({"is_anomaly": np.zeros(n, bool), "is_fill_event": np.zeros(n, bool),
+                        "is_post_fill_unstable": np.zeros(n, bool)})
+    if n == 0:
+        return out
+    res = result if result is not None else compute_usage(ts, gallons, capacity, orders)
+
+    kept = clean_readings(ts, gallons, capacity).index
+    out["is_anomaly"] = ~t.isin(kept)
+
+    excluded = g >= capacity * BLIND_ZONE_FRACTION
+    for f in res.fills:
+        start, settle_end = pd.Timestamp(f.start), pd.Timestamp(f.end) + pd.Timedelta(hours=SETTLE_HOURS)
+        in_win = (t > start) & (t <= settle_end)
+        rising = np.flatnonzero(in_win & (g > f.pre_level + FILL_STEP_GAL))
+        if rising.size:
+            out.loc[rising[0], "is_fill_event"] = True
+            out.loc[rising[0], "is_anomaly"] = False
+        excluded |= in_win
+    out.loc[excluded & ~out.is_fill_event.values, "is_post_fill_unstable"] = True
+
+    if not res.level.empty:
+        lt = _to_sec(res.level.index)
+        sec = _to_sec(t)
+        # only judge readings with close neighbours; sparse (e.g. daily) readings can't be told from real burn
+        gaps = np.diff(sec)
+        spacing = np.maximum(np.concatenate([[np.inf], gaps]), np.concatenate([gaps, [np.inf]]))
+        dense = spacing <= MAX_LINEAR_GAP_HOURS * 3600
+        inside = (sec >= lt[0]) & (sec <= lt[-1]) & ~excluded & dense
+        fitted = np.interp(sec, lt, res.level.values)
+        out.loc[inside & (np.abs(g - fitted) > ANOMALY_GAL), "is_anomaly"] = True
+    return out

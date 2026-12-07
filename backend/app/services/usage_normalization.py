@@ -109,6 +109,9 @@ class UsageNormalizer:
     def recalculate_usage(self, location_id: int, days: Optional[int] = None):
         """Rebuild `daily_usage` for a location. `days` limits which dates are rewritten."""
         logger.info(f"Recalculating usage for location {location_id}, days={days}")
+        from app.services.tank_service import TankService
+        changed = TankService(self.db).reflag_location(location_id)
+        logger.info(f"Re-flagged {changed} tank readings for location {location_id}")
         rows = self.compute(location_id)
         start_limit = date.today() - timedelta(days=days) if days else None
 
